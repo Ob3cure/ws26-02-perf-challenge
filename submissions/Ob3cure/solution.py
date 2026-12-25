@@ -1,71 +1,82 @@
-"""
-Replace the call to legacy_sim.solve with your implementation.
-Return NumPy float64 arrays: final_grid (H, W) and energy (N,).
-Compare against the FP64 reference with rtol=1e-5 and atol=1e-6.
-"""
-
+import os
 import ctypes
 import numpy as np
-import os
 
-# 1. 加载编译好的 .so 文件
-# 假设你把 pure_cuda.cu (Phase 1) 和 diffusion.cu (Phase 3) 合并编译成了 libpure_cuda.so
-lib_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libpure_cuda.so")
+lib_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libkernel.so")
 lib = ctypes.CDLL(lib_path)
 
-# 2. 定义 Phase 1 的函数签名
-lib.run_phase1.argtypes = [
-    ctypes.POINTER(ctypes.c_double), # h_P
-    ctypes.POINTER(ctypes.c_double), # h_M
-    ctypes.POINTER(ctypes.c_double), # h_energy
-    ctypes.c_int,                    # N
-    ctypes.c_int                     # D
+lib.run.argtypes = [
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_longlong),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_double, ctypes.c_int
 ]
 
-# 3. 定义 Phase 3 的函数签名
-lib.run_phase3.argtypes = [
-    ctypes.POINTER(ctypes.c_double), # h_grid (输入)
-    ctypes.POINTER(ctypes.c_double), # h_output (输出)
-    ctypes.c_int,                    # M (行数 H)
-    ctypes.c_int,                    # N (列数 W)
-    ctypes.c_double,                 # dt
-    ctypes.c_int                     # steps
-]
+lib.alloc_pinned.argtypes = [ctypes.c_size_t]
+lib.alloc_pinned.restype = ctypes.c_void_p
+lib.free_pinned.argtypes = [ctypes.c_void_p]
+
+# 全局缓存：key=(shape, dtype) -> (ptr, numpy_view)
+_pinned = {}
+
+def _ctypes_type(dtype):
+    if dtype == np.float64:
+        return ctypes.c_double
+    if dtype == np.int64:
+        return ctypes.c_longlong
+    raise TypeError(f"unsupported dtype {dtype}")
+
+def get_pinned(shape, dtype):
+    key = (tuple(shape), dtype)
+    if key not in _pinned:
+        size = int(np.prod(shape))
+        nbytes = size * np.dtype(dtype).itemsize
+        ptr = lib.alloc_pinned(nbytes)
+        if ptr is None or ptr == 0:
+            raise MemoryError("cudaHostAlloc failed")
+        arr = np.ctypeslib.as_array(
+            (_ctypes_type(dtype) * size).from_address(ptr)
+        ).reshape(shape)
+        _pinned[key] = (ptr, arr)
+    return _pinned[key][1]
+
+def _p(ptr, dtype):
+    return ctypes.cast(ptr, ctypes.POINTER(dtype))
 
 def solve(P, M, grid, coords, steps, dt):
     N, D = P.shape
     H, W = grid.shape
 
-    # ================= Phase 1: Attention & Energy (CUDA) =================
-    # 确保输入是连续的 float64
-    P_c = np.ascontiguousarray(P, dtype=np.float64)
-    M_c = np.ascontiguousarray(M, dtype=np.float64)
-    energy_c = np.empty(N, dtype=np.float64)
+    # 拿 Pinned 缓冲，灌入数据（CPU->CPU 快拷贝）
+    Pp = get_pinned((N, D), np.float64)
+    Mp = get_pinned((D, D), np.float64)
+    gridp = get_pinned((H, W), np.float64)
+    coordsp = get_pinned((N, 2), np.int64)
+    outp = get_pinned((H, W), np.float64)
+    enerp = get_pinned((N,), np.float64)
 
-    # 调用 C++ 封装好的 Phase 1
-    lib.run_phase1(
-        P_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        M_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        energy_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        N, D
+    np.copyto(Pp, P)
+    np.copyto(Mp, M)
+    np.copyto(gridp, grid)
+    np.copyto(coordsp, coords)
+
+    lib.run(
+        _p(Pp.ctypes.data, ctypes.c_double),
+        _p(Mp.ctypes.data, ctypes.c_double),
+        _p(coordsp.ctypes.data, ctypes.c_longlong),
+        _p(gridp.ctypes.data, ctypes.c_double),
+        _p(enerp.ctypes.data, ctypes.c_double),
+        _p(outp.ctypes.data, ctypes.c_double),
+        N, D, H, W, float(dt), int(steps)
     )
-    energy = energy_c
 
-    # ================= Phase 2: Scatter-Add (CPU) =================
-    # 修正：使用 coords[:, 0] 和 coords[:, 1] 获取所有粒子的行列索引
-    current = np.ascontiguousarray(grid, dtype=np.float64)
-    np.add.at(current, (coords[:, 0], coords[:, 1]), energy)
-
-    # ================= Phase 3: Reaction-Diffusion (CUDA) =================
+    # 从 Pinned 拷回普通数组返回给 eval
     final_grid = np.empty((H, W), dtype=np.float64)
-    
-    # 调用 C++ 封装好的 Phase 3
-    lib.run_phase3(
-        current.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        final_grid.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        H, W,
-        float(dt),
-        int(steps)
-    )
-
+    energy = np.empty(N, dtype=np.float64)
+    np.copyto(final_grid, outp)
+    np.copyto(energy, enerp)
     return final_grid, energy
