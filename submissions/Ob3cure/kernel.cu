@@ -101,8 +101,9 @@ __global__ void cuda_matmul(const double* A, const double* B, double* output, in
 namespace kernel_fa
 {
 constexpr int BC = 32;
-constexpr int MAX_D = 128;
+constexpr int TILE_D = 32;
 constexpr int WARPS = 8;
+constexpr int MAX_D = 512;
 constexpr int COLS = MAX_D / 32;
 
 __device__ __forceinline__ double warp_max(double v) {
@@ -122,8 +123,8 @@ __global__ void flash_attention_energy(
     double* __restrict__ energy,
     int N, int D, double scale)
 {
-    __shared__ double KV[BC][MAX_D + 1];
-    __shared__ double Qrow[WARPS][MAX_D + 1];
+    __shared__ double KV[BC][TILE_D + 1];
+    __shared__ double Qrow[WARPS][TILE_D + 1];
     __shared__ double Pt[WARPS][BC];
 
     int warp = threadIdx.x >> 5;
@@ -135,45 +136,68 @@ __global__ void flash_attention_energy(
     #pragma unroll
     for (int c = 0; c < COLS; c++) dc[c] = lane + c * 32;
 
-    if (row_ok) {
-        for (int d = lane; d < D; d += 32) Qrow[warp][d] = Q[r * D + d];
-    }
-    __syncwarp();
-
     double m = -INFINITY, l = 0.0, O[COLS] = {0.0};
 
     for (int kv0 = 0; kv0 < N; kv0 += BC) {
-        for (int e = threadIdx.x; e < BC * D; e += blockDim.x) {
-            int k = e / D, d = e % D, g = kv0 + k;
-            KV[k][d] = (g < N) ? P[g * D + d] : 0.0;
+        double s = 0.0;
+
+        for (int d_tile = 0; d_tile < D; d_tile += TILE_D) {
+            if (row_ok && (d_tile + lane) < D)
+                Qrow[warp][lane] = Q[r * D + d_tile + lane];
+            else
+                Qrow[warp][lane] = 0.0;
+
+            for (int e = threadIdx.x; e < BC * TILE_D; e += blockDim.x) {
+                int k = e / TILE_D, d = e % TILE_D, g = kv0 + k;
+                KV[k][d] = (g < N && (d_tile + d) < D) ? P[g * D + d_tile + d] : 0.0;
+            }
+            __syncthreads();
+
+            if (row_ok) {
+                double partial_s = 0.0;
+                #pragma unroll
+                for (int d = 0; d < TILE_D; d++) partial_s += Qrow[warp][d] * KV[lane][d];
+                s += partial_s;
+            }
+            __syncthreads();
         }
-        __syncthreads();
+
+        s *= scale;
+        if (row_ok && kv0 + lane >= N) s = -INFINITY;
 
         if (row_ok) {
-            double s = 0.0;
-            for (int d = 0; d < D; d++) s += Qrow[warp][d] * KV[lane][d];
-            s *= scale;
-            if (kv0 + lane >= N) s = -INFINITY;
-
             double mn = fmax(m, warp_max(s));
             double corr = exp(m - mn);
             double p = exp(s - mn);
             l = l * corr + warp_sum(p);
+            m = mn;
 
             Pt[warp][lane] = p;
             __syncwarp();
 
             #pragma unroll
             for (int c = 0; c < COLS; c++) O[c] *= corr;
-            for (int k = 0; k < BC; k++) {
-                double pk = Pt[warp][k];
+
+            for (int d_tile = 0; d_tile < D; d_tile += TILE_D) {
+                for (int e = threadIdx.x; e < BC * TILE_D; e += blockDim.x) {
+                    int k = e / TILE_D, d = e % TILE_D, g = kv0 + k;
+                    KV[k][d] = (g < N && (d_tile + d) < D) ? P[g * D + d_tile + d] : 0.0;
+                }
+                __syncthreads();
+
                 #pragma unroll
-                for (int c = 0; c < COLS; c++)
-                    if (dc[c] < D) O[c] += pk * KV[k][dc[c]];
+                for (int c = 0; c < COLS; c++) {
+                    if (dc[c] >= d_tile && dc[c] < d_tile + TILE_D) {
+                        int local_d = dc[c] - d_tile;
+                        double sum_u = 0.0;
+                        #pragma unroll
+                        for (int k = 0; k < BC; k++) sum_u += Pt[warp][k] * KV[k][local_d];
+                        O[c] += sum_u;
+                    }
+                }
+                __syncthreads();
             }
-            m = mn;
         }
-        __syncthreads();
     }
 
     if (row_ok) {
@@ -185,7 +209,6 @@ __global__ void flash_attention_energy(
         if (lane == 0) energy[r] = e;
     }
 }
-
 };
 
 // =======================================================================
@@ -451,77 +474,71 @@ extern "C" void run(
     kernel_index_add::cuda_index_add<<<(N + bm - 1) / bm, bm, 0, stream1>>>(d_index, d_energy, d_grid, N, gridM, gridN);
     cudaEventRecord(event_index_add_done,stream1);
     
-    double* temp;
-    double* d_in = d_grid;      
-    double* d_out = d_output;   
-    for(int i = 0; i < steps; i++) {
-        dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
-        dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
-                        (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
-        kernel_diffusion::cuda_diffusion<<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
-        
-        temp = d_in; 
-        d_in = d_out; 
-        d_out = temp;
-    }
-
     // double* temp;
     // double* d_in = d_grid;      
     // double* d_out = d_output;   
-    // if(steps < 8)
-    // {
-    //     for(int i = 0; i < steps; i++)
-    //     {
-    //         dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
-    //         dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
-    //                         (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
-    //         kernel_diffusion::cuda_diffusion<<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
-
-    //         temp = d_in;
-    //         d_in = d_out;
-    //         d_out = temp;
-    //     }
+    // for(int i = 0; i < steps; i++) {
+    //     dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
+    //     dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
+    //                     (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
+    //     kernel_diffusion::cuda_diffusion<<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
+        
+    //     temp = d_in; 
+    //     d_in = d_out; 
+    //     d_out = temp;
     // }
-    // else
-    // {
-    //     int _epoch_4 = steps / 4;
-    //     int _epoch_2 = (steps % 4) / 2;
-    //     int _epoch_1 = steps % 2;
 
-    //     for(int i = 0; i < _epoch_4; i++)
-    //     {
-    //         dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
-    //         dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
-    //                         (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
-    //         kernel_diffusion::cuda_diffusion_tsteps<4><<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
+    double* temp;
+    double* d_in = d_grid;      
+    double* d_out = d_output;   
+    if(steps < 8)
+    {
+        for(int i = 0; i < steps; i++)
+        {
+            dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
+            dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
+                            (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
+            kernel_diffusion::cuda_diffusion<<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
 
-    //         temp = d_in;
-    //         d_in = d_out;
-    //         d_out = temp;
-    //     }
-    //     for(int i = 0; i < _epoch_2; i++)
-    //     {
-    //         dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
-    //         dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
-    //                         (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
-    //         kernel_diffusion::cuda_diffusion_tsteps<2><<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
+            temp = d_in;
+            d_in = d_out;
+            d_out = temp;
+        }
+    }
+    else
+    {
+        int _epoch_4 = steps / 4;
+        int _epoch_2 = (steps % 4) / 2;
+        int _epoch_1 = steps % 2;
 
-    //         temp = d_in;
-    //         d_in = d_out;
-    //         d_out = temp;
-    //     }
-    //     for(int i = 0; i < _epoch_1; i++)
-    //     {
-    //         dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
-    //         dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
-    //                         (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
-    //         kernel_diffusion::cuda_diffusion<<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
+        dim3 block_diff(kernel_diffusion::BlockN, kernel_diffusion::BlockM);
+        dim3 grid_diff((gridN + kernel_diffusion::BlockN - 1) / kernel_diffusion::BlockN, 
+                        (gridM + kernel_diffusion::BlockM - 1) / kernel_diffusion::BlockM);
+        for(int i = 0; i < _epoch_4; i++)
+        {
+            kernel_diffusion::cuda_diffusion_tsteps<4><<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
 
-    //         temp = d_in;
-    //         d_in = d_out;
-    //         d_out = temp;
-    //     }
-    // }
+            temp = d_in;
+            d_in = d_out;
+            d_out = temp;
+        }
+        for(int i = 0; i < _epoch_2; i++)
+        {
+            kernel_diffusion::cuda_diffusion_tsteps<2><<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
+
+            temp = d_in;
+            d_in = d_out;
+            d_out = temp;
+        }
+        for(int i = 0; i < _epoch_1; i++)
+        {
+            kernel_diffusion::cuda_diffusion<<<grid_diff, block_diff, 0, stream1>>>(d_in, d_out, gridM, gridN, dt);
+
+            temp = d_in;
+            d_in = d_out;
+            d_out = temp;
+        }
+    }
     cudaMemcpyAsync(h_output, d_in, gridM * gridN * sizeof(double), cudaMemcpyDeviceToHost, stream1);
     //cudaFreeAsync(d_output,stream1);
 
@@ -575,6 +592,31 @@ extern "C" void test_matmul(
     cudaFree(d_P);
     cudaFree(d_M);
     cudaFree(d_Q);
+}
+
+extern "C" void test_fa(
+    const double* h_Q, const double* h_P, double* h_energy,
+    int N, int D)
+{
+    double *d_Q, *d_P, *d_energy;
+    cudaMalloc(&d_Q, N * D * sizeof(double));
+    cudaMalloc(&d_P, N * D * sizeof(double));
+    cudaMalloc(&d_energy, N * sizeof(double));
+
+    cudaMemcpy(d_Q, h_Q, N * D * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_P, h_P, N * D * sizeof(double), cudaMemcpyHostToDevice);
+
+    double scale = 1.0 / sqrt((double)D);
+    dim3 block_fa(kernel_fa::WARPS * 32);
+    dim3 grid_fa((N + kernel_fa::WARPS - 1) / kernel_fa::WARPS);
+    kernel_fa::flash_attention_energy<<<grid_fa, block_fa>>>(d_Q, d_P, d_energy, N, D, scale);
+
+    cudaDeviceSynchronize();
+    cudaMemcpy(h_energy, d_energy, N * sizeof(double), cudaMemcpyDeviceToHost);
+
+    cudaFree(d_Q);
+    cudaFree(d_P);
+    cudaFree(d_energy);
 }
 
 extern "C" void* alloc_pinned(size_t bytes) {
